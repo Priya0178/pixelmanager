@@ -68,15 +68,33 @@ async def checker(session, run, index, wake, state):
             pass
 
 
+class TelegramError(RuntimeError):
+    pass
+
+
 async def telegram(session, token, admins, db, wake, state):
-    async def call(method, **payload):
+    async def call(method, retried=False, **payload):
         async with session.post(f"https://api.telegram.org/bot{token}/{method}",
                                 json=payload, allow_redirects=False) as response:
-            data = await response.json()
+            try:
+                data = await response.json()
+            except (ValueError, aiohttp.ContentTypeError):
+                raise TelegramError(f"{method} HTTP {response.status} invalid JSON") from None
             if not data.get("ok"):
-                if response.status == 429:
-                    await asyncio.sleep(data.get("parameters", {}).get("retry_after", 30))
-                raise RuntimeError(f"Telegram HTTP {response.status}")
+                code = data.get("error_code", response.status)
+                detail = " ".join(str(data.get("description", "no description")).replace(token, "[redacted]").split())[:240]
+                wait = 0
+                if code == 429:
+                    wait = max(1, int(data.get("parameters", {}).get("retry_after", 30)))
+                elif code == 409:
+                    wait = 25
+                reason = f"{method} HTTP {response.status} code={code} {detail}"
+                if wait:
+                    log.warning("Telegram %s | cooldown=%ss", reason, wait)
+                    await asyncio.sleep(wait)
+                    if code == 429 and method == "sendMessage" and not retried:
+                        return await call(method, retried=True, **payload)
+                raise TelegramError(reason)
             return data["result"]
 
     identity = await call("getMe")
@@ -107,6 +125,9 @@ async def telegram(session, token, admins, db, wake, state):
                         answer += "\nChecker · " + state["status"]
                 await call("sendMessage", chat_id=chat["id"], text=answer,
                            link_preview_options={"is_disabled": True})
+        except TelegramError as error:
+            log.warning("Telegram request failed | %s | retry polling in 5s", error)
+            await asyncio.sleep(5)
         except Exception as error:
             log.warning("Telegram polling deferred (%s)", type(error).__name__)
             await asyncio.sleep(5)
@@ -146,6 +167,9 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     try:
         asyncio.run(main())
+    except TelegramError as exc:
+        log.error("Telegram startup failed | %s", exc)
+        raise SystemExit(1) from None
     except Exception as exc:
         log.error("Startup failed (%s). Check .env, Mongo access and Telegram token.", type(exc).__name__)
         raise SystemExit(1) from None
